@@ -1,0 +1,6 @@
+{
+  "name": "KlarLyd",
+  "description": "Gjør videolyd klarere, transkriber tale til tekst med tidsstempler og legg stilrene undertekster rett på videoen.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

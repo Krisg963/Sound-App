@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="nb" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KlarLyd</title>
+    <meta
+      name="description"
+      content="Gjør videolyd klarere, transkriber tale til tekst med tidsstempler og legg stilrene undertekster rett på videoen."
+    />
+    <meta property="og:title" content="KlarLyd" />
+    <meta
+      property="og:description"
+      content="Gjør videolyd klarere, transkriber tale til tekst med tidsstempler og legg stilrene undertekster rett på videoen."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      try {
+        var savedTheme = localStorage.getItem('klarlyd-theme');
+        if (savedTheme === 'light') {
+          document.documentElement.classList.remove('dark');
+        } else {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body class="bg-[var(--bg-canvas)] text-[var(--text-primary)] antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
