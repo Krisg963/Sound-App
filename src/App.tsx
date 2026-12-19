@@ -13,6 +13,7 @@ import type {
   SubtitleStyle,
   TranscribeResponse,
   TranslateResponse,
+  TranscriptShortcuts,
   WorkspaceTab,
 } from "./types";
 import {
@@ -29,7 +30,9 @@ import {
   DEFAULT_AUDIO_SETTINGS,
   DEFAULT_SUBTITLE_STYLE,
   loadCustomAudioPresets,
+  loadTranscriptShortcuts,
   saveCustomAudioPresets,
+  saveTranscriptShortcuts,
   stripExtension,
 } from "./lib/presets";
 import {
@@ -37,7 +40,9 @@ import {
   buildTxt,
   buildVtt,
   cleanFillersAndSplitSegments,
+  mergeSegmentWithNext,
   parseSrtOrVtt,
+  splitSegmentAtCursor,
   triggerDownload,
   unifiedTextToSegments,
 } from "./lib/subtitles";
@@ -145,6 +150,9 @@ export default function App() {
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(DEFAULT_AUDIO_SETTINGS);
   const [audioApproved, setAudioApproved] = useState<boolean>(false);
   const [customPresets, setCustomPresets] = useState<CustomAudioPreset[]>(loadCustomAudioPresets);
+  const [transcriptShortcuts, setTranscriptShortcuts] = useState<TranscriptShortcuts>(
+    loadTranscriptShortcuts,
+  );
 
   // Subtitle state with undo/redo history stacks
   const [segments, setSegments] = useState<SubtitleSegment[]>([]);
@@ -177,6 +185,7 @@ export default function App() {
   const segmentsRef = useRef<SubtitleSegment[]>(segments);
   const editHistoryDebounceRef = useRef<number | null>(null);
   const editSnapshotPendingRef = useRef<SubtitleSegment[] | null>(null);
+  const lastEnhancedUseIsolatedRef = useRef<boolean>(false);
 
   segmentsRef.current = segments;
 
@@ -232,7 +241,21 @@ export default function App() {
 
   const activeAudioBuffer = useIsolatedAudio && isolatedBuffer ? isolatedBuffer : audioBuffer;
 
-  // Real acoustic clarity report driving the editing gate
+  // Baseline clarity measurement of original unenhanced audio (A reference)
+  const baselineClarity = useMemo<AudioClarityReport>(() => {
+    if (!audioBuffer) {
+      return {
+        score: 0,
+        isReady: false,
+        estimatedSnrDb: 0,
+        statusLabel: "Trenger mer klarhet",
+        advice: "Last inn en fil med lyd for å analysere klarhet.",
+      };
+    }
+    return analyzeAudioClarity(audioBuffer, { ...audioSettings, enabled: false });
+  }, [audioBuffer, audioSettings]);
+
+  // Real acoustic clarity report driving the editing gate (active playback path)
   const audioClarity = useMemo<AudioClarityReport>(() => {
     if (!activeAudioBuffer) {
       return {
@@ -245,6 +268,15 @@ export default function App() {
     }
     return analyzeAudioClarity(activeAudioBuffer, audioSettings);
   }, [activeAudioBuffer, audioSettings]);
+
+  // Enhanced B reference score so A/B comparison always shows real B clarity even while previewing A
+  const enhancedClarity = useMemo<AudioClarityReport>(() => {
+    const bBuffer = isolatedBuffer ?? audioBuffer;
+    if (!bBuffer) {
+      return baselineClarity;
+    }
+    return analyzeAudioClarity(bBuffer, { ...audioSettings, enabled: true });
+  }, [isolatedBuffer, audioBuffer, audioSettings, baselineClarity]);
 
   // Auto-save local draft whenever transcript, style, audio settings, or approval change
   useEffect(() => {
@@ -716,6 +748,69 @@ export default function App() {
     );
   }, [segments, commitSegmentsWithHistory, showToast]);
 
+  const handleChangeShortcuts = useCallback(
+    (next: TranscriptShortcuts) => {
+      setTranscriptShortcuts(next);
+      saveTranscriptShortcuts(next);
+    },
+    [],
+  );
+
+  const handleSplitSegment = useCallback(
+    (lineIndex: number, charOffsetInText: number): number | null => {
+      const result = splitSegmentAtCursor(segmentsRef.current, lineIndex, charOffsetInText);
+      if (!result) {
+        showToast("Linjen har for få ord til å splittes");
+        return null;
+      }
+      commitSegmentsWithHistory(result.segments);
+      const newSeg = result.segments[result.newSegmentIndex];
+      if (newSeg) handleSeek(newSeg.start);
+      showToast("Splittet segment i to linjer");
+      return result.newSegmentIndex;
+    },
+    [commitSegmentsWithHistory, handleSeek, showToast],
+  );
+
+  const handleMergeSegment = useCallback(
+    (lineIndex: number): number | null => {
+      const currentList = segmentsRef.current;
+      // If user is on the very last line, merge it with the line above instead of failing silently
+      const targetIndex =
+        lineIndex >= currentList.length - 1 ? currentList.length - 2 : lineIndex;
+      const result = mergeSegmentWithNext(currentList, targetIndex);
+      if (!result) {
+        showToast("Trenger minst to linjer for å slå sammen");
+        return null;
+      }
+      commitSegmentsWithHistory(result.segments);
+      const mergedSeg = result.segments[result.mergedIndex];
+      if (mergedSeg) handleSeek(mergedSeg.start);
+      showToast("Slo sammen to tekstsegmenter");
+      return result.mergedIndex;
+    },
+    [commitSegmentsWithHistory, handleSeek, showToast],
+  );
+
+  const handleQuickAbToggle = useCallback(() => {
+    const isListeningToB = audioSettings.enabled || (Boolean(isolatedBuffer) && useIsolatedAudio);
+    if (isListeningToB) {
+      lastEnhancedUseIsolatedRef.current = Boolean(isolatedBuffer) && useIsolatedAudio;
+      setAudioSettings((prev) => ({ ...prev, enabled: false }));
+      setUseIsolatedAudio(false);
+      showToast("A/B: Spiller originallyd (A)");
+    } else {
+      const restoreIsolated = Boolean(isolatedBuffer) && lastEnhancedUseIsolatedRef.current;
+      setAudioSettings((prev) => ({ ...prev, enabled: true }));
+      if (restoreIsolated) {
+        setUseIsolatedAudio(true);
+        showToast(`A/B: Spiller ${isolatedLabel?.toLowerCase() || "isolert lyd"} (B)`);
+      } else {
+        showToast("A/B: Spiller forbedret lyd (B)");
+      }
+    }
+  }, [audioSettings.enabled, isolatedBuffer, useIsolatedAudio, isolatedLabel, showToast]);
+
   const handleAutoEnhance = useCallback(() => {
     if (!activeAudioBuffer) return;
     const tuned = computeAutoClaritySettings(activeAudioBuffer, audioSettings);
@@ -1152,6 +1247,8 @@ export default function App() {
                 <AudioPanel
                   settings={audioSettings}
                   clarity={audioClarity}
+                  baselineClarity={baselineClarity}
+                  enhancedClarity={enhancedClarity}
                   audioApproved={audioApproved}
                   duration={media.duration}
                   currentTime={currentTime}
@@ -1164,12 +1261,16 @@ export default function App() {
                   audioActionError={audioActionError}
                   onChange={setAudioSettings}
                   onAutoEnhance={handleAutoEnhance}
+                  onQuickAbToggle={handleQuickAbToggle}
                   onApproveAudio={handleApproveAudio}
                   onSaveCustomPreset={handleSaveCustomPreset}
                   onDeleteCustomPreset={handleDeleteCustomPreset}
                   onRunSpectralIsolation={handleRunSpectralIsolation}
                   onReconstructSpeech={handleReconstructSpeech}
-                  onToggleUseIsolated={setUseIsolatedAudio}
+                  onToggleUseIsolated={(enabled) => {
+                    lastEnhancedUseIsolatedRef.current = enabled;
+                    setUseIsolatedAudio(enabled);
+                  }}
                   onClearIsolated={handleClearIsolated}
                 />
               )}
@@ -1185,6 +1286,7 @@ export default function App() {
                   isExtractingKeywords={isExtractingKeywords}
                   bilingualEnabled={Boolean(subtitleStyle.bilingualEnabled)}
                   bilingualLanguage={subtitleStyle.bilingualLanguage}
+                  shortcuts={transcriptShortcuts}
                   errorMessage={transcribeError}
                   onTranscribe={handleTranscribe}
                   onTranslate={handleTranslate}
@@ -1193,6 +1295,9 @@ export default function App() {
                     setSubtitleStyle((prev) => ({ ...prev, bilingualEnabled: enabled }))
                   }
                   onClearSecondaryLanguage={handleClearSecondaryLanguage}
+                  onChangeShortcuts={handleChangeShortcuts}
+                  onSplitSegment={handleSplitSegment}
+                  onMergeSegment={handleMergeSegment}
                   onImportSubtitles={handleImportSubtitles}
                   onCleanFillers={handleCleanFillers}
                   onSeek={handleSeek}

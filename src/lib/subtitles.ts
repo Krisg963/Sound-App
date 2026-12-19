@@ -339,6 +339,134 @@ export function unifiedTextToSegments(
   return result;
 }
 
+/**
+ * Splits a subtitle segment into two cues at a character offset inside `seg.text`.
+ * Falls back to splitting near the middle word boundary if offset is at either edge.
+ */
+export function splitSegmentAtCursor(
+  segments: SubtitleSegment[],
+  lineIndex: number,
+  charOffsetInText: number,
+): { segments: SubtitleSegment[]; newSegmentIndex: number } | null {
+  const seg = segments[lineIndex];
+  if (!seg) return null;
+
+  const trimmed = seg.text.replace(/\s+/g, " ").trim();
+  const words = trimmed.split(" ").filter(Boolean);
+  if (words.length < 2) return null;
+
+  let splitIdx = -1;
+  if (charOffsetInText > 0 && charOffsetInText < trimmed.length) {
+    // Snap split offset to nearest space boundary
+    const before = trimmed.slice(0, charOffsetInText).trim();
+    const after = trimmed.slice(charOffsetInText).trim();
+    if (before.length > 0 && after.length > 0) {
+      // Find word boundary closest to charOffsetInText
+      let bestDist = Infinity;
+      let cursor = 0;
+      for (let i = 0; i < words.length - 1; i += 1) {
+        cursor += words[i].length;
+        const dist = Math.abs(cursor - charOffsetInText);
+        if (dist < bestDist) {
+          bestDist = dist;
+          splitIdx = cursor;
+        }
+        cursor += 1; // space
+      }
+    }
+  }
+
+  let firstText: string;
+  let secondText: string;
+  if (splitIdx > 0 && splitIdx < trimmed.length) {
+    firstText = trimmed.slice(0, splitIdx).trim();
+    secondText = trimmed.slice(splitIdx).trim();
+  } else {
+    const midWord = Math.max(1, Math.floor(words.length / 2));
+    firstText = words.slice(0, midWord).join(" ").trim();
+    secondText = words.slice(midWord).join(" ").trim();
+  }
+
+  if (!firstText || !secondText) return null;
+
+  const totalDur = Math.max(0.4, seg.end - seg.start);
+  const ratio = Math.max(0.2, Math.min(0.8, firstText.length / (firstText.length + secondText.length)));
+  const minHalf = Math.min(0.35, totalDur * 0.4);
+  const rawMid = seg.start + totalDur * ratio;
+  const midTime = Math.round(Math.max(seg.start + minHalf, Math.min(seg.end - minHalf, rawMid)) * 100) / 100;
+
+  const firstLower = firstText.toLowerCase();
+  const secondLower = secondText.toLowerCase();
+  const firstKeywords = seg.keywords?.filter((k) => firstLower.includes(k.toLowerCase()));
+  const secondKeywords = seg.keywords?.filter((k) => secondLower.includes(k.toLowerCase()));
+
+  const firstSeg: SubtitleSegment = {
+    id: seg.id,
+    start: seg.start,
+    end: midTime,
+    text: firstText,
+    speaker: seg.speaker,
+    secondaryText: seg.secondaryText,
+    keywords: firstKeywords && firstKeywords.length > 0 ? firstKeywords : undefined,
+  };
+
+  const secondSeg: SubtitleSegment = {
+    id: createSegmentId(),
+    start: midTime,
+    end: seg.end,
+    text: secondText,
+    speaker: seg.speaker,
+    secondaryText: undefined,
+    keywords: secondKeywords && secondKeywords.length > 0 ? secondKeywords : undefined,
+  };
+
+  const next = [...segments];
+  next.splice(lineIndex, 1, firstSeg, secondSeg);
+  return { segments: next, newSegmentIndex: lineIndex + 1 };
+}
+
+/**
+ * Merges `segments[lineIndex]` with `segments[lineIndex + 1]`, combining timestamps,
+ * primary text, bilingual secondary text, and keywords cleanly.
+ */
+export function mergeSegmentWithNext(
+  segments: SubtitleSegment[],
+  lineIndex: number,
+): { segments: SubtitleSegment[]; mergedIndex: number } | null {
+  if (lineIndex < 0 || lineIndex >= segments.length - 1) return null;
+  const current = segments[lineIndex];
+  const nextSeg = segments[lineIndex + 1];
+
+  const mergedText = `${current.text.trim()} ${nextSeg.text.trim()}`.replace(/\s+/g, " ").trim();
+  const secondaryParts = [current.secondaryText?.trim(), nextSeg.secondaryText?.trim()].filter(
+    Boolean,
+  ) as string[];
+  const mergedSecondary = secondaryParts.length > 0 ? secondaryParts.join(" ") : undefined;
+
+  const kwSet = new Map<string, string>();
+  for (const kw of [...(current.keywords || []), ...(nextSeg.keywords || [])]) {
+    const clean = kw.trim();
+    if (clean && !kwSet.has(clean.toLowerCase())) {
+      kwSet.set(clean.toLowerCase(), clean);
+    }
+  }
+  const mergedKeywords = kwSet.size > 0 ? Array.from(kwSet.values()) : undefined;
+
+  const merged: SubtitleSegment = {
+    id: current.id,
+    start: current.start,
+    end: Math.max(current.end, nextSeg.end),
+    text: mergedText,
+    speaker: current.speaker || nextSeg.speaker,
+    secondaryText: mergedSecondary,
+    keywords: mergedKeywords,
+  };
+
+  const updated = [...segments];
+  updated.splice(lineIndex, 2, merged);
+  return { segments: updated, mergedIndex: lineIndex };
+}
+
 export function triggerDownload(
   content: Blob | string,
   filename: string,

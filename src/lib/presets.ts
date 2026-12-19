@@ -5,6 +5,8 @@ import type {
   LoudnessTarget,
   SubtitlePresetId,
   SubtitleStyle,
+  TranscriptShortcutAction,
+  TranscriptShortcuts,
 } from "../types";
 
 export const AUDIO_PRESETS: Record<
@@ -251,6 +253,180 @@ export function saveCustomAudioPresets(presets: CustomAudioPreset[]): void {
   } catch {
     // ignore storage errors
   }
+}
+
+const TRANSCRIPT_SHORTCUTS_KEY = "klarlyd-transcript-shortcuts";
+
+export const DEFAULT_TRANSCRIPT_SHORTCUTS: TranscriptShortcuts = {
+  prevLine: "Alt+ArrowUp",
+  nextLine: "Alt+ArrowDown",
+  splitSegment: "Alt+S",
+  mergeWithNext: "Alt+M",
+};
+
+export const TRANSCRIPT_SHORTCUT_META: Array<{
+  action: TranscriptShortcutAction;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  {
+    action: "prevLine",
+    label: "Forrige linje",
+    shortLabel: "Forrige",
+    description: "Hopp til forrige tekstlinje og spol videoen dit.",
+  },
+  {
+    action: "nextLine",
+    label: "Neste linje",
+    shortLabel: "Neste",
+    description: "Hopp til neste tekstlinje og spol videoen dit.",
+  },
+  {
+    action: "splitSegment",
+    label: "Splitt segment",
+    shortLabel: "Splitt",
+    description: "Del aktiv linje i to ved markøren (eller på midten).",
+  },
+  {
+    action: "mergeWithNext",
+    label: "Slå sammen med neste",
+    shortLabel: "Slå sammen",
+    description: "Slå sammen aktiv linje med neste undertekstlinje.",
+  },
+];
+
+export function loadTranscriptShortcuts(): TranscriptShortcuts {
+  try {
+    const raw = localStorage.getItem(TRANSCRIPT_SHORTCUTS_KEY);
+    if (!raw) return { ...DEFAULT_TRANSCRIPT_SHORTCUTS };
+    const parsed = JSON.parse(raw) as Partial<TranscriptShortcuts>;
+    return {
+      prevLine:
+        typeof parsed.prevLine === "string" && parsed.prevLine.trim()
+          ? parsed.prevLine.trim()
+          : DEFAULT_TRANSCRIPT_SHORTCUTS.prevLine,
+      nextLine:
+        typeof parsed.nextLine === "string" && parsed.nextLine.trim()
+          ? parsed.nextLine.trim()
+          : DEFAULT_TRANSCRIPT_SHORTCUTS.nextLine,
+      splitSegment:
+        typeof parsed.splitSegment === "string" && parsed.splitSegment.trim()
+          ? parsed.splitSegment.trim()
+          : DEFAULT_TRANSCRIPT_SHORTCUTS.splitSegment,
+      mergeWithNext:
+        typeof parsed.mergeWithNext === "string" && parsed.mergeWithNext.trim()
+          ? parsed.mergeWithNext.trim()
+          : DEFAULT_TRANSCRIPT_SHORTCUTS.mergeWithNext,
+    };
+  } catch {
+    return { ...DEFAULT_TRANSCRIPT_SHORTCUTS };
+  }
+}
+
+export function saveTranscriptShortcuts(shortcuts: TranscriptShortcuts): void {
+  try {
+    localStorage.setItem(TRANSCRIPT_SHORTCUTS_KEY, JSON.stringify(shortcuts));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function normalizeShortcutKeyFromCode(code: string, key: string): string | null {
+  if (["Control", "Meta", "Alt", "Shift", "AltGraph"].includes(key)) {
+    return null;
+  }
+  if (/^Key[A-Z]$/.test(code)) {
+    return code.slice(3);
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    return code.slice(5);
+  }
+  const specialMap: Record<string, string> = {
+    ArrowUp: "ArrowUp",
+    ArrowDown: "ArrowDown",
+    ArrowLeft: "ArrowLeft",
+    ArrowRight: "ArrowRight",
+    Enter: "Enter",
+    Space: "Space",
+    BracketLeft: "[",
+    BracketRight: "]",
+    Comma: ",",
+    Period: ".",
+    Slash: "/",
+    Semicolon: ";",
+    Minus: "-",
+    Equal: "=",
+  };
+  if (specialMap[code]) return specialMap[code];
+  if (key.length === 1) return key.toUpperCase();
+  return key || null;
+}
+
+export function eventToShortcutString(e: {
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  code: string;
+  key: string;
+}): string | null {
+  const normalizedKey = normalizeShortcutKeyFromCode(e.code, e.key);
+  if (!normalizedKey) return null;
+  const parts: string[] = [];
+  if (e.ctrlKey || e.metaKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  // Require at least one modifier or an arrow/function key so typing normal letters still works
+  const isNavKey = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(normalizedKey) || /^F([1-9]|1[0-2])$/.test(normalizedKey);
+  if (parts.length === 0 && !isNavKey) return null;
+  parts.push(normalizedKey);
+  return parts.join("+");
+}
+
+export function matchesShortcut(
+  e: {
+    ctrlKey: boolean;
+    metaKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    code: string;
+    key: string;
+  },
+  combo: string,
+): boolean {
+  if (!combo) return false;
+  const tokens = combo.split("+").map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) return false;
+
+  const needCtrl = tokens.some((t) => t.toLowerCase() === "ctrl" || t.toLowerCase() === "cmd");
+  const needAlt = tokens.some((t) => t.toLowerCase() === "alt");
+  const needShift = tokens.some((t) => t.toLowerCase() === "shift");
+  const keyToken = tokens[tokens.length - 1];
+
+  const hasCtrl = e.ctrlKey || e.metaKey;
+  if (hasCtrl !== needCtrl || e.altKey !== needAlt || e.shiftKey !== needShift) {
+    return false;
+  }
+
+  const actualKey = normalizeShortcutKeyFromCode(e.code, e.key);
+  if (!actualKey) return false;
+  return actualKey.toLowerCase() === keyToken.toLowerCase();
+}
+
+export function formatShortcutLabel(combo: string): string {
+  if (!combo) return "Ikke satt";
+  return combo
+    .split("+")
+    .map((part) => {
+      if (part === "ArrowUp") return "↑";
+      if (part === "ArrowDown") return "↓";
+      if (part === "ArrowLeft") return "←";
+      if (part === "ArrowRight") return "→";
+      if (part === "Space") return "Mellomrom";
+      return part;
+    })
+    .join(" + ");
 }
 
 export function formatTime(seconds: number): string {

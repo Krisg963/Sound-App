@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   AlertCircle,
+  ArrowLeftRight,
   ArrowRight,
   BookmarkPlus,
   CheckCircle2,
@@ -30,6 +31,8 @@ import { AI_VOICE_OPTIONS, AUDIO_PRESETS, formatClockShort, LOUDNESS_TARGETS } f
 interface AudioPanelProps {
   settings: AudioSettings;
   clarity: AudioClarityReport;
+  baselineClarity: AudioClarityReport;
+  enhancedClarity: AudioClarityReport;
   audioApproved: boolean;
   duration: number;
   currentTime: number;
@@ -42,6 +45,7 @@ interface AudioPanelProps {
   audioActionError: string | null;
   onChange: (next: AudioSettings) => void;
   onAutoEnhance: () => void;
+  onQuickAbToggle: () => void;
   onApproveAudio: () => void;
   onSaveCustomPreset: (name: string) => void;
   onDeleteCustomPreset: (id: string) => void;
@@ -102,6 +106,8 @@ const PRESET_ORDER: Array<Exclude<AudioPresetId, "custom">> = [
 export function AudioPanel({
   settings,
   clarity,
+  baselineClarity,
+  enhancedClarity,
   audioApproved,
   duration,
   currentTime,
@@ -114,6 +120,7 @@ export function AudioPanel({
   audioActionError,
   onChange,
   onAutoEnhance,
+  onQuickAbToggle,
   onApproveAudio,
   onSaveCustomPreset,
   onDeleteCustomPreset,
@@ -218,6 +225,71 @@ export function AudioPanel({
           <span>Gjør lyden klar automatisk</span>
         </button>
       </div>
+
+      {/* One-click A/B audio comparison */}
+      {(() => {
+        const isListeningToB = settings.enabled || (hasIsolatedAudio && useIsolatedAudio);
+        const bLabel = hasIsolatedAudio ? isolatedLabel || "Isolert" : "Forbedret";
+        const delta = enhancedClarity.score - baselineClarity.score;
+
+        return (
+          <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-semibold text-[var(--text-primary)]">
+                A/B-sammenligning
+              </span>
+              <span className="font-mono-tabular text-xs text-[var(--text-muted)]">
+                {isListeningToB ? `B · ${bLabel}` : "A · Original"}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={onQuickAbToggle}
+              aria-pressed={isListeningToB}
+              className={`mt-2.5 flex h-10 w-full items-center justify-center gap-2 rounded-lg border px-3 text-sm font-semibold transition-colors cursor-pointer ${
+                isListeningToB
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)] hover:bg-[var(--accent)]/20"
+                  : "border-[var(--border-hairline)] bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] hover:border-[var(--accent)]/60"
+              }`}
+            >
+              <ArrowLeftRight className="h-4 w-4 text-[var(--accent)]" />
+              <span>
+                {isListeningToB
+                  ? "Bytt til originallyd (A)"
+                  : `Bytt til ${bLabel.toLowerCase()} lyd (B)`}
+              </span>
+            </button>
+
+            <div className="mt-2.5 flex items-center justify-between gap-2 text-xs tabular-nums">
+              <span
+                className={
+                  !isListeningToB
+                    ? "font-semibold text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)]"
+                }
+              >
+                A · Original: {baselineClarity.score}/100
+              </span>
+              <span
+                className={
+                  isListeningToB
+                    ? "font-semibold text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)]"
+                }
+              >
+                B · {bLabel}: {enhancedClarity.score}/100
+                {delta > 0 && (
+                  <span className="ml-1 font-medium text-[var(--success)]">+{delta}</span>
+                )}
+              </span>
+            </div>
+            <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+              Klikk under avspilling for å høre forskjellen umiddelbart uten å stoppe lyden.
+            </p>
+          </div>
+        );
+      })()}
 
       {/* ONE simple master clarity slider */}
       <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3.5">

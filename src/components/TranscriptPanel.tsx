@@ -1,7 +1,36 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Highlighter, Languages, Loader2, Sparkles, Wand2, AlertCircle, FileUp } from "lucide-react";
-import type { JobProgress, SubtitleSegment } from "../types";
-import { formatTime, TRANSLATION_LANGUAGES } from "../lib/presets";
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronUp,
+  FileUp,
+  Highlighter,
+  Keyboard,
+  Languages,
+  Loader2,
+  Merge,
+  RotateCcw,
+  Scissors,
+  Sparkles,
+  Wand2,
+} from "lucide-react";
+import type {
+  JobProgress,
+  SubtitleSegment,
+  TranscriptShortcutAction,
+  TranscriptShortcuts,
+} from "../types";
+import {
+  DEFAULT_TRANSCRIPT_SHORTCUTS,
+  eventToShortcutString,
+  formatShortcutLabel,
+  formatTime,
+  matchesShortcut,
+  TRANSCRIPT_SHORTCUT_META,
+  TRANSLATION_LANGUAGES,
+} from "../lib/presets";
 import { segmentsToUnifiedText } from "../lib/subtitles";
 
 interface TranscriptPanelProps {
@@ -14,6 +43,7 @@ interface TranscriptPanelProps {
   isExtractingKeywords: boolean;
   bilingualEnabled: boolean;
   bilingualLanguage?: string;
+  shortcuts: TranscriptShortcuts;
   errorMessage: string | null;
   onTranscribe: (opts: {
     useEnhanced: boolean;
@@ -24,6 +54,9 @@ interface TranscriptPanelProps {
   onExtractKeywords: () => void;
   onToggleBilingual: (enabled: boolean) => void;
   onClearSecondaryLanguage: () => void;
+  onChangeShortcuts: (next: TranscriptShortcuts) => void;
+  onSplitSegment: (lineIndex: number, charOffsetInText: number) => number | null;
+  onMergeSegment: (lineIndex: number) => number | null;
   onImportSubtitles: (file: File) => void;
   onCleanFillers: () => void;
   onSeek: (time: number) => void;
@@ -41,12 +74,16 @@ export function TranscriptPanel({
   isExtractingKeywords,
   bilingualEnabled,
   bilingualLanguage,
+  shortcuts,
   errorMessage,
   onTranscribe,
   onTranslate,
   onExtractKeywords,
   onToggleBilingual,
   onClearSecondaryLanguage,
+  onChangeShortcuts,
+  onSplitSegment,
+  onMergeSegment,
   onImportSubtitles,
   onCleanFillers,
   onSeek,
@@ -57,10 +94,15 @@ export function TranscriptPanel({
   const [showTimestampsInBox, setShowTimestampsInBox] = useState(false);
   const [targetLang, setTargetLang] = useState("Engelsk");
   const [translateMode, setTranslateMode] = useState<"replace" | "bilingual">("bilingual");
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [recordingAction, setRecordingAction] = useState<TranscriptShortcutAction | null>(null);
+  const [shortcutFeedback, setShortcutFeedback] = useState<string | null>(null);
+  const [activeLineIdx, setActiveLineIdx] = useState(0);
   const [draftText, setDraftText] = useState(() =>
     segmentsToUnifiedText(segments, false, true),
   );
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isUserTypingRef = useRef(false);
 
   const externalSerialized = useMemo(
@@ -105,6 +147,159 @@ export function TranscriptPanel({
     return unique.size;
   }, [segments]);
 
+  const getCaretLineInfo = () => {
+    const el = textareaRef.current;
+    const text = el ? el.value : draftText;
+    const caret = el ? (el.selectionStart ?? 0) : 0;
+    const before = text.slice(0, caret);
+    const linesBefore = before.split("\n");
+    const lineIndex = Math.max(0, Math.min(Math.max(0, segments.length - 1), linesBefore.length - 1));
+    const colInLine = linesBefore[linesBefore.length - 1]?.length ?? 0;
+    const allLines = text.split("\n");
+    const rawLine = allLines[lineIndex] || "";
+    return { lineIndex, colInLine, rawLine, allLines };
+  };
+
+  const getCharOffsetInSegmentText = (lineIndex: number, rawLine: string, colInLine: number): number => {
+    const seg = segments[lineIndex];
+    if (!seg) return colInLine;
+    let prefixLen = 0;
+    if (showTimestampsInBox) {
+      const tsMatch = /^\[\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\]\s*/.exec(rawLine);
+      if (tsMatch) prefixLen += tsMatch[0].length;
+    }
+    const afterTs = rawLine.slice(prefixLen);
+    if (seg.speaker?.trim()) {
+      const expectedSpeaker = `${seg.speaker.trim()}: `;
+      if (afterTs.startsWith(expectedSpeaker)) {
+        prefixLen += expectedSpeaker.length;
+      }
+    }
+    return Math.max(0, colInLine - prefixLen);
+  };
+
+  const focusLineAtIndex = (targetIdx: number) => {
+    if (segments.length === 0) return;
+    const clamped = Math.max(0, Math.min(segments.length - 1, targetIdx));
+    setActiveLineIdx(clamped);
+    const targetSeg = segments[clamped];
+    if (targetSeg) {
+      onSeek(targetSeg.start);
+    }
+
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      const lines = el.value.split("\n");
+      let startPos = 0;
+      for (let i = 0; i < Math.min(clamped, lines.length); i += 1) {
+        startPos += lines[i].length + 1;
+      }
+      el.focus();
+      el.setSelectionRange(startPos, startPos);
+    });
+  };
+
+  const runJumpRelative = (delta: -1 | 1) => {
+    if (segments.length === 0) return;
+    const { lineIndex } = getCaretLineInfo();
+    const baseIdx = document.activeElement === textareaRef.current ? lineIndex : activeLineIdx;
+    const targetIdx = Math.max(0, Math.min(segments.length - 1, baseIdx + delta));
+    focusLineAtIndex(targetIdx);
+  };
+
+  const runSplitCurrent = () => {
+    if (segments.length === 0) return;
+    const { lineIndex, rawLine, colInLine } = getCaretLineInfo();
+    const targetIdx = document.activeElement === textareaRef.current ? lineIndex : activeLineIdx;
+    const offset = getCharOffsetInSegmentText(targetIdx, rawLine, colInLine);
+    isUserTypingRef.current = false;
+    const resultIdx = onSplitSegment(targetIdx, offset);
+    if (resultIdx !== null) {
+      setActiveLineIdx(resultIdx);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        const lines = el.value.split("\n");
+        let startPos = 0;
+        for (let i = 0; i < Math.min(resultIdx, lines.length); i += 1) {
+          startPos += lines[i].length + 1;
+        }
+        el.focus();
+        el.setSelectionRange(startPos, startPos);
+      });
+    }
+  };
+
+  const runMergeCurrent = () => {
+    if (segments.length < 2) return;
+    const { lineIndex } = getCaretLineInfo();
+    const targetIdx = document.activeElement === textareaRef.current ? lineIndex : activeLineIdx;
+    isUserTypingRef.current = false;
+    const mergedIdx = onMergeSegment(targetIdx);
+    if (mergedIdx !== null) {
+      setActiveLineIdx(mergedIdx);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        const lines = el.value.split("\n");
+        let startPos = 0;
+        for (let i = 0; i < Math.min(mergedIdx, lines.length); i += 1) {
+          startPos += lines[i].length + 1;
+        }
+        el.focus();
+        el.setSelectionRange(startPos, startPos);
+      });
+    }
+  };
+
+  const handleShortcutKeyCapture = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!recordingAction) return;
+    if (e.key === "Escape") {
+      setRecordingAction(null);
+      setShortcutFeedback(null);
+      return;
+    }
+    const combo = eventToShortcutString(e);
+    if (!combo) {
+      setShortcutFeedback("Kombiner med Alt, Ctrl/Cmd eller Shift (eller bruk piltast/F-tast).");
+      return;
+    }
+    const conflict = (Object.keys(shortcuts) as TranscriptShortcutAction[]).find(
+      (action) => action !== recordingAction && shortcuts[action].toLowerCase() === combo.toLowerCase(),
+    );
+    if (conflict) {
+      const conflictMeta = TRANSCRIPT_SHORTCUT_META.find((m) => m.action === conflict);
+      setShortcutFeedback(
+        `«${formatShortcutLabel(combo)}» brukes allerede for «${conflictMeta?.label || conflict}».`,
+      );
+      return;
+    }
+    onChangeShortcuts({ ...shortcuts, [recordingAction]: combo });
+    setRecordingAction(null);
+    setShortcutFeedback(`Lagret hurtigtast: ${formatShortcutLabel(combo)}`);
+    window.setTimeout(() => setShortcutFeedback(null), 2200);
+  };
+
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (segments.length === 0) return;
+    if (matchesShortcut(e, shortcuts.prevLine)) {
+      e.preventDefault();
+      runJumpRelative(-1);
+    } else if (matchesShortcut(e, shortcuts.nextLine)) {
+      e.preventDefault();
+      runJumpRelative(1);
+    } else if (matchesShortcut(e, shortcuts.splitSegment)) {
+      e.preventDefault();
+      runSplitCurrent();
+    } else if (matchesShortcut(e, shortcuts.mergeWithNext)) {
+      e.preventDefault();
+      runMergeCurrent();
+    }
+  };
+
   const handleTextChange = (nextText: string) => {
     isUserTypingRef.current = true;
     setDraftText(nextText);
@@ -119,6 +314,7 @@ export function TranscriptPanel({
     if (segments.length === 0) return;
     const caret = e.currentTarget.selectionStart ?? 0;
     const lineIndex = e.currentTarget.value.slice(0, caret).split("\n").length - 1;
+    setActiveLineIdx(Math.max(0, Math.min(segments.length - 1, lineIndex)));
     const targetSeg = segments[lineIndex];
     if (targetSeg) {
       onSeek(targetSeg.start);
@@ -250,9 +446,16 @@ export function TranscriptPanel({
         </div>
 
         <textarea
+          ref={textareaRef}
           value={draftText}
           onChange={(e) => handleTextChange(e.target.value)}
           onClick={handleTextareaClick}
+          onKeyDown={handleTextareaKeyDown}
+          onKeyUp={() => {
+            if (segments.length > 0) {
+              setActiveLineIdx(getCaretLineInfo().lineIndex);
+            }
+          }}
           rows={14}
           spellCheck={true}
           placeholder={
@@ -263,6 +466,137 @@ export function TranscriptPanel({
             showTimestampsInBox ? "font-mono-tabular text-[12.5px]" : ""
           }`}
         />
+
+        {/* Quick line jump / split / merge toolbar */}
+        {segments.length > 0 && (
+          <div className="grid grid-cols-4 gap-1.5">
+            <button
+              type="button"
+              onClick={() => runJumpRelative(-1)}
+              title={`Forrige linje (${formatShortcutLabel(shortcuts.prevLine)})`}
+              className="flex h-8 items-center justify-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-elevated)] cursor-pointer whitespace-nowrap"
+            >
+              <ArrowUp className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span>Forrige</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => runJumpRelative(1)}
+              title={`Neste linje (${formatShortcutLabel(shortcuts.nextLine)})`}
+              className="flex h-8 items-center justify-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-elevated)] cursor-pointer whitespace-nowrap"
+            >
+              <ArrowDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span>Neste</span>
+            </button>
+            <button
+              type="button"
+              onClick={runSplitCurrent}
+              title={`Splitt segment (${formatShortcutLabel(shortcuts.splitSegment)})`}
+              className="flex h-8 items-center justify-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-elevated)] cursor-pointer whitespace-nowrap"
+            >
+              <Scissors className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <span>Splitt</span>
+            </button>
+            <button
+              type="button"
+              disabled={segments.length < 2}
+              onClick={runMergeCurrent}
+              title={`Slå sammen med neste (${formatShortcutLabel(shortcuts.mergeWithNext)})`}
+              className="flex h-8 items-center justify-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-elevated)] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <Merge className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <span>Slå sammen</span>
+            </button>
+          </div>
+        )}
+
+        {/* Collapsible customizable keyboard shortcuts editor */}
+        <div className="border-t border-[var(--border-hairline)] pt-2">
+          <button
+            type="button"
+            onClick={() => {
+              setShowShortcuts((prev) => !prev);
+              setRecordingAction(null);
+              setShortcutFeedback(null);
+            }}
+            aria-expanded={showShortcuts}
+            className="flex w-full items-center justify-between py-0.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <span className="flex items-center gap-1.5">
+              <Keyboard className="h-3.5 w-3.5" />
+              <span>Egendefinerte hurtigtaster</span>
+            </span>
+            {showShortcuts ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          </button>
+
+          {showShortcuts && (
+            <div className="mt-2.5 flex flex-col gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-elevated)]/40 p-3">
+              <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                Klikk en tastekombinasjon for å endre den. Hurtigtastene virker mens du redigerer i tekstboksen.
+              </p>
+
+              <div className="divide-y divide-[var(--border-hairline)]">
+                {TRANSCRIPT_SHORTCUT_META.map((item) => {
+                  const isRecording = recordingAction === item.action;
+                  return (
+                    <div
+                      key={item.action}
+                      className="flex items-center justify-between gap-2 py-2 first:pt-1 last:pb-1"
+                    >
+                      <div className="min-w-0">
+                        <span className="block text-xs font-medium text-[var(--text-primary)]">
+                          {item.label}
+                        </span>
+                        <span className="block truncate text-[11px] text-[var(--text-muted)]">
+                          {item.description}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecordingAction(isRecording ? null : item.action);
+                          setShortcutFeedback(null);
+                        }}
+                        onKeyDown={isRecording ? handleShortcutKeyCapture : undefined}
+                        onBlur={() => {
+                          if (isRecording) setRecordingAction(null);
+                        }}
+                        aria-label={`Endre hurtigtast for ${item.label}`}
+                        className={`shrink-0 rounded-md border px-2.5 py-1 font-mono-tabular text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          isRecording
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)] ring-2 ring-[var(--accent)]/30"
+                            : "border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:border-[var(--accent)]/60"
+                        }`}
+                      >
+                        {isRecording ? "Trykk taster..." : formatShortcutLabel(shortcuts[item.action])}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {shortcutFeedback && (
+                <p className="text-[11px] font-medium text-[var(--accent)]">{shortcutFeedback}</p>
+              )}
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeShortcuts({ ...DEFAULT_TRANSCRIPT_SHORTCUTS });
+                    setRecordingAction(null);
+                    setShortcutFeedback("Tilbakestilte hurtigtaster til standard");
+                    window.setTimeout(() => setShortcutFeedback(null), 2000);
+                  }}
+                  className="flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>Tilbakestill standard</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)] tabular-nums">
           <div className="flex items-center gap-2">

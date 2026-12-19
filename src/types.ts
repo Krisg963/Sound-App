@@ -172,3 +172,12 @@ export interface ProjectDraft {
   audioApproved?: boolean;
   savedAt: number;
 }
+
+export type TranscriptShortcutAction =
+  | "prevLine"
+  | "nextLine"
+  | "splitSegment"
+  | "mergeWithNext";
+
+export type TranscriptShortcuts = Record<TranscriptShortcutAction, string>;
+
